@@ -1,12 +1,7 @@
-"proposal check (run manually by plowsof)":
+proposal check:
     image: php:8.1
     stage: deploy
     script:
-        - |
-          if [ "$GITLAB_USER_LOGIN" != "plowsofff" ]; then
-            echo "This check is run manually by plowsof. Nothing is wrong with your proposal, please wait."
-            exit 1
-          fi
         - |
           apt-get -qq update && 
           apt-get install -y jq && 
@@ -30,7 +25,5 @@
           chmod +x pre_parser_1.sh && 
           ./pre_parser_1.sh
     rules:
-        - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $GITLAB_USER_LOGIN == "plowsofff"
         - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-          when: manual
         - if: $CI_PIPELINE_SOURCE == "web"

@@ -27,7 +27,7 @@ variables:
 .setup: &setup |
   set -euo pipefail
   apt-get -qq update > /dev/null && apt-get -qq install -y --no-install-recommends ca-certificates curl git jq > /dev/null
-  api="$CI_API_V4_URL/projects/$CI_PROJECT_ID"
+  api="$CI_API_V4_URL/projects/${CI_MERGE_REQUEST_PROJECT_ID:-$CI_PROJECT_ID}"
   auth=()
   [[ -z ${PRE_PARSER_TOKEN:-} ]] || auth=(-H "PRIVATE-TOKEN: $PRE_PARSER_TOKEN")
   tools=$(mktemp -d)
@@ -82,22 +82,13 @@ variables:
       rm -rf "$d"
   }
 
-# Only plowsof runs the check (plowsofff on repo.getmonero.org). Anyone else's pipeline waits as
-# a manual job, and stops with a message if they start it. In a contributor's fork there is no
-# token to comment with, so the run that counts is the one in the main project.
-"proposal check (run manually by plowsof)":
+# In a contributor's fork the merge request is still read from the main project. There is no token
+# there, so the result is only in the log; a run in the main project comments.
+proposal check:
   image: debian@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8
   rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_SERVER_HOST == "repo.getmonero.org" && $GITLAB_USER_LOGIN == "plowsofff"
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_SERVER_HOST == "gitlab.com" && $GITLAB_USER_LOGIN == "plowsof"
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      when: manual
   script:
-    - |
-      case "$CI_SERVER_HOST/$GITLAB_USER_LOGIN" in
-          repo.getmonero.org/plowsofff | gitlab.com/plowsof) ;;
-          *) echo "This check is run manually by plowsof. Nothing is wrong with your proposal, please wait."; exit 1 ;;
-      esac
     - *setup
     - |
       MR=$CI_MERGE_REQUEST_IID
@@ -108,7 +99,7 @@ variables:
       git init -q repo
       cd repo
       # the target branch, and the merge request's commit (a fork's too: GitLab keeps it here)
-      git fetch -q "$CI_PROJECT_URL.git" "+refs/heads/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME:refs/base" "+refs/merge-requests/$MR/head:refs/pr"
+      git fetch -q "$CI_MERGE_REQUEST_PROJECT_URL.git" "+refs/heads/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME:refs/base" "+refs/merge-requests/$MR/head:refs/pr"
       rc=0
       BASE=refs/base HEAD=refs/pr DESCRIPTION=../description.md FRONTMATTER_AWK="$tools/frontmatter.awk" DIFF_FILE=../diff.txt bash "$tools/pre_parser.sh" \
           2>&1 | tee ../out.txt || rc=$?
