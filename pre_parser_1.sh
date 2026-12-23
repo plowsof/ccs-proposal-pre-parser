@@ -44,7 +44,7 @@ has_yaml_front_matter() {
 }
 
 echo "Fetching merge request description from GitLab API..."
-MR_DESCRIPTION=$(curl -s --fail "$CI_API_V4_URL/projects/$CI_PROJECT_ID/merge_requests/$CI_MERGE_REQUEST_IID" | jq -r '.description')
+MR_DESCRIPTION=$(curl -s --fail "$CI_API_V4_URL/projects/$CI_MERGE_REQUEST_PROJECT_ID/merge_requests/$CI_MERGE_REQUEST_IID" | jq -r '.description')
 if [ $? -ne 0 ]; then
   echo "Failed to fetch the merge request description."
   exit 1
