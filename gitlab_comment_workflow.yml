@@ -21,13 +21,24 @@
 # they should be anyway): a push to one, the merge too, updates the comments of the merge
 # requests whose proposals it adds or changes, a fork's too.
 
+# The merge request webhook keeps the comment current: GitLab starts no pipeline in this project
+# when a fork is pushed to, and none at all when a description is edited. Add a pipeline trigger
+# token (Settings > CI/CD), and a webhook (Settings > Webhooks) with only "Merge request events":
+#   https://<host>/api/v4/projects/<id>/ref/<default branch>/trigger/pipeline?token=<trigger token>
+# Only the merge request's number is taken from what it sends; the rest is asked of GitLab.
+
 variables:
   GIT_STRATEGY: none
+
+# a push to the branch must not cancel a check the webhook started on it
+workflow:
+  auto_cancel:
+    on_new_commit: none
 
 .setup: &setup |
   set -euo pipefail
   apt-get -qq update > /dev/null && apt-get -qq install -y --no-install-recommends ca-certificates curl git jq > /dev/null
-  api="$CI_API_V4_URL/projects/$CI_PROJECT_ID"
+  api="$CI_API_V4_URL/projects/${CI_MERGE_REQUEST_PROJECT_ID:-$CI_PROJECT_ID}"
   auth=()
   [[ -z ${PRE_PARSER_TOKEN:-} ]] || auth=(-H "PRIVATE-TOKEN: $PRE_PARSER_TOKEN")
   tools=$(mktemp -d)
@@ -42,17 +53,22 @@ variables:
   SUMS
   # comment MR BODY: the one comment on merge request MR, edited in place: its own (GitLab lets
   # only its author edit a comment: after a new token, a new one, and PRE_PARSER_REFRESH below)
+  # If its comments can't be read, it posts nothing and fails: a second comment would stay for good.
   comment() {
-      local body id me
+      local body id="" me page=1 notes
       if [[ -z ${PRE_PARSER_TOKEN:-} ]]; then echo "(no PRE_PARSER_TOKEN: no comment)"; return 0; fi
       body=$(printf '<!-- pre-parser -->\n%s' "$2" | jq -Rs '{body: .}')
-      me=$(curl -fsS "${auth[@]}" "$CI_API_V4_URL/user" | jq -r '.id') || me=0
-      id=$(curl -fsS "${auth[@]}" "$api/merge_requests/$1/notes?per_page=100&sort=asc" \
-          | jq -r --argjson me "${me:-0}" '[.[] | select(.author.id == $me and (.body | startswith("<!-- pre-parser -->")))][0].id // empty') || id=
+      me=$(curl -fsS "${auth[@]}" "$CI_API_V4_URL/user" | jq -er '.id') || { echo "(could not read the token's user: no comment)"; return 1; }
+      while [[ -z $id ]]; do
+          notes=$(curl -fsS "${auth[@]}" "$api/merge_requests/$1/notes?per_page=100&sort=asc&page=$page") || { echo "(could not read the comments: no comment)"; return 1; }
+          id=$(jq -r --argjson me "$me" '[.[] | select(.author.id == $me and (.body | startswith("<!-- pre-parser -->")))][0].id // empty' <<<"$notes") || return 1
+          [[ $(jq length <<<"$notes") == 100 ]] || break
+          page=$((page + 1))
+      done
       if [[ -n $id ]]; then
-          curl -fsS -o /dev/null -X PUT "${auth[@]}" -H 'Content-Type: application/json' -d "$body" "$api/merge_requests/$1/notes/$id" || echo "(could not update the comment)"
+          curl -fsS -o /dev/null -X PUT "${auth[@]}" -H 'Content-Type: application/json' -d "$body" "$api/merge_requests/$1/notes/$id" || { echo "(could not update the comment)"; return 1; }
       else
-          curl -fsS -o /dev/null -X POST "${auth[@]}" -H 'Content-Type: application/json' -d "$body" "$api/merge_requests/$1/notes" || echo "(could not comment)"
+          curl -fsS -o /dev/null -X POST "${auth[@]}" -H 'Content-Type: application/json' -d "$body" "$api/merge_requests/$1/notes" || { echo "(could not comment)"; return 1; }
       fi
   }
   # summary REV FILE: the proposal FILE at REV as the site reads it, once in Work in Progress or
@@ -60,80 +76,88 @@ variables:
   # without backticks, entities as text: a proposal's words can't add links or mention anyone.
   # Nothing if it doesn't read, or is still funding required.
   summary() {
-      local d line stages
+      local d line stages f=${2##*/}
       d=$(mktemp -d)
-      git show "$1:$2" > "$d/$2" 2> /dev/null || return 0
-      line=$(cd "$d" && LC_ALL=C awk -f "$tools/frontmatter.awk" "$2" 2> /dev/null) || line=
+      git show "$1:$2" > "$d/$f" 2> /dev/null || return 0
+      line=$(cd "$d" && LC_ALL=C awk -f "$tools/frontmatter.awk" "$f" 2> /dev/null) || line=
       [[ -n $line && $(cut -f2 <<<"$line") != fr ]] || return 0
       stages='{"fr": "Funding Required", "wip": "Work in Progress", "cp": "Completed"}'
-      (cd "$d" && LC_ALL=C awk -f "$tools/markdown.awk" "$2") | jq -r --arg l "$line" --argjson s "$stages" '
+      (cd "$d" && LC_ALL=C awk -f "$tools/markdown.awk" "$f") | jq -r --arg l "$line" --argjson s "$stages" '
           def text: gsub("&lt;"; "<") | gsub("&gt;"; ">") | gsub("&quot;"; "\"") | gsub("&#39;|&apos;"; "\u0027") | gsub("&amp;"; "&") | gsub("`"; "");
-          # the amount of a payout as written ("40", "40.5 XMR", "1,500"): its leading number
-          def xmr: text | gsub(","; "") | (capture("^\\s*(?<n>[0-9]+(\\.[0-9]+)?)").n // "0") | tonumber;
+          # a payout as written ("40", "40.5 XMR", "1,500"): its number, or null if it is anything
+          # else ("890 (refund)", a date), which is shown but not counted
+          def xmr: text | (capture("^\\s*(?<n>[0-9]+(\\.[0-9]+)?|[0-9]{1,3}(,[0-9]{3})+(\\.[0-9]+)?)\\s*(XMR)?\\s*$"; "i").n // null) | if . then gsub(","; "") | tonumber else null end;
           def fmt: . * 1e8 | round / 1e8 | tostring;
           ($l | split("\t")) as $f | ($f[5] | tonumber? // 0) as $amount
           | [.payouts[] | select(.[0] != "" or .[1] != "")] as $p
-          | ([$p[] | .[1] | xmr] | add // 0) as $paid
-          | "\($s[$f[1]] // $f[1]): \($amount | fmt) XMR, \($paid | fmt) paid out, \(([$amount - $paid, 0] | max) | fmt) remaining", "",
+          | ([$p[] | .[1] | xmr // 0] | add // 0) as $paid
+          | "\($s[$f[1]] // $f[1]): \($amount | fmt) XMR, \($paid | fmt) paid out\(if $f[1] == "cp" then "" else ", \([$amount - $paid, 0] | max | fmt) remaining" end)", "",
             "Payouts:",
-            (if ($p | length) == 0 then "  (none yet)" else $p[] | "  \(.[0] | text) · \(.[1] | text) XMR" end),
+            (if ($p | length) == 0 then "  (none yet)" else $p[] | "  \(.[0] | text) · \((.[1] | xmr) as $n | if $n then "\($n | fmt) XMR" elif .[1] == "" then "no amount" else "\(.[1] | text) (not counted)" end)" end),
             ($f[9] // "" | split("\u001f") | map(select(. != "") | text) | if length > 0 then "", "Tags: \(join(", "))" else empty end)' \
           | { printf '\n```\n'; cat; printf '```\n'; }
       rm -rf "$d"
   }
 
-# Only plowsof runs the check (plowsofff on repo.getmonero.org). Anyone else's pipeline waits as
-# a manual job, and stops with a message if they start it. In a contributor's fork there is no
-# token to comment with, so the run that counts is the one in the main project.
-"proposal check (run manually by plowsof)":
+# On a merge request pipeline, and on the webhook. In a contributor's fork there is no token, so the
+# result is only in the log; the webhook's run, in this project, comments.
+proposal check:
   image: debian@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8
+  resource_group: pre-parser   # one at a time, so two runs can't both post a first comment
   rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_SERVER_HOST == "repo.getmonero.org" && $GITLAB_USER_LOGIN == "plowsofff"
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_SERVER_HOST == "gitlab.com" && $GITLAB_USER_LOGIN == "plowsof"
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      when: manual
+    - if: $CI_PIPELINE_SOURCE == "trigger"
   script:
-    - |
-      case "$CI_SERVER_HOST/$GITLAB_USER_LOGIN" in
-          repo.getmonero.org/plowsofff | gitlab.com/plowsof) ;;
-          *) echo "This check is run manually by plowsof. Nothing is wrong with your proposal, please wait."; exit 1 ;;
-      esac
     - *setup
     - |
-      MR=$CI_MERGE_REQUEST_IID
+      if [[ $CI_PIPELINE_SOURCE == trigger ]]; then
+          [[ -f ${TRIGGER_PAYLOAD:-} ]] || { echo "not started by the webhook: nothing to check"; exit 0; }
+          # opened, reopened, new commits (oldrev), or its description or target branch edited
+          MR=$(jq -r 'select(.object_kind == "merge_request") | .changes as $c | .object_attributes
+              | select(.action == "open" or .action == "reopen" or (.action == "update" and (.oldrev or $c.description or $c.target_branch)))
+              | .iid' "$TRIGGER_PAYLOAD")
+          [[ $MR =~ ^[0-9]+$ ]] || { echo "no change to check"; exit 0; }
+      else
+          MR=$CI_MERGE_REQUEST_IID
+      fi
       work=$(mktemp -d)
       cd "$work"
       # the description in full (CI_MERGE_REQUEST_DESCRIPTION is cut at 2700 characters)
-      curl -fsS "${auth[@]}" "$api/merge_requests/$MR" | jq -r '.description // ""' > description.md
+      curl -fsS "${auth[@]}" "$api/merge_requests/$MR" > mr.json
+      [[ $(jq -r .state mr.json) == opened ]] || { echo "!$MR isn't open: not checked"; exit 0; }
+      jq -r '.description // ""' mr.json > description.md
       git init -q repo
       cd repo
       # the target branch, and the merge request's commit (a fork's too: GitLab keeps it here)
-      git fetch -q "$CI_PROJECT_URL.git" "+refs/heads/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME:refs/base" "+refs/merge-requests/$MR/head:refs/pr"
+      git fetch -q "${CI_MERGE_REQUEST_PROJECT_URL:-$CI_PROJECT_URL}.git" "+refs/heads/$(jq -r .target_branch ../mr.json):refs/base" "+refs/merge-requests/$MR/head:refs/pr"
+      commit=$(git rev-parse --short=8 refs/pr)
       rc=0
       BASE=refs/base HEAD=refs/pr DESCRIPTION=../description.md FRONTMATTER_AWK="$tools/frontmatter.awk" DIFF_FILE=../diff.txt bash "$tools/pre_parser.sh" \
           2>&1 | tee ../out.txt || rc=$?
       # The result as one comment, edited on each run. The proposal's text can be in it: inside a
       # code block, without backticks, so it can't add links or mention anyone.
       result=$(sed 's/\x1b\[[0-9;]*m//g' ../out.txt | grep -E '^(Error|Warning): ' | tr -d '`' || true)
-      if ((rc)); then head="❌ The proposal check failed"; else head="✅ The proposal check passed"; fi
       # the description's differences from the file: its lines -, the file's +, at most 40 lines
       diff=""
       if [[ -s ../diff.txt ]]; then
           diff=$(tr -d '`' < ../diff.txt | awk 'NR <= 40; NR == 41 { print "... (more in the log)" }')
           diff=$(printf '\nThe description (-) and the file (+), below the front matter:\n\n```diff\n%s\n```\n' "$diff")
       fi
-      if ((rc)); then
-          comment "$MR" "$(printf '%s.\n\n```\n%s\n```\n%s\n[The check'"'"'s log](%s)\n' "$head" "${result:-See the log.}" "$diff" "$CI_JOB_URL")"
+      # merged or closed meanwhile: its comment is no longer the check's
+      state=$(curl -fsS "${auth[@]}" "$api/merge_requests/$MR" | jq -r .state)
+      if [[ $state != opened ]]; then echo "!$MR is $state now: no comment"
+      elif ((rc)); then
+          comment "$MR" "$(printf '❌ The proposal check failed (%s).\n\n```\n%s\n```\n%s\n[The check'"'"'s log](%s)\n' "$commit" "${result:-See the log.}" "$diff" "$CI_JOB_URL")"
       else
-          comment "$MR" "$head."
+          comment "$MR" "✅ The proposal check passed ($commit)."
       fi
-      exit "$rc"
+      # the webhook's pipelines are the branch's: a proposal's error is not one of the branch
+      [[ $CI_PIPELINE_SOURCE == trigger ]] || exit "$rc"
 
 # A push to a protected branch (a merge, a maintainer's edit: a payout, a stage): for each
-# proposal it adds or changes, the merge request that added it gets the comment: a link to the
-# proposal on that branch and to edit it there, its stage, payouts and what remains, as they are
-# now. The file the maintainers later change keeps its name, so the link always opens its newest
-# version. At most 20 proposals a push (a branch pushed whole changes none: no earlier commit).
+# proposal it adds, changes, renames or removes, the merge request that added it gets the comment:
+# a link to the proposal on that branch and to edit it there, its stage, payouts and what remains,
+# as they are now; or that it was removed. At most 20 proposals a push (a branch pushed whole changes none: no earlier commit).
 #
 # PRE_PARSER_REFRESH=1, a pipeline run by hand on such a branch (Build > Pipelines > Run
 # pipeline, that variable; or the API): every merge request merged into it gets its comment
@@ -141,6 +165,7 @@ variables:
 # its own; delete them first, as a maintainer), or a change to this file.
 proposal:
   image: debian@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8
+  resource_group: pre-parser
   rules:
     - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"
     - if: $CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $PRE_PARSER_REFRESH && $CI_COMMIT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"
@@ -150,17 +175,29 @@ proposal:
       branch=$CI_COMMIT_BRANCH
       repo=$(mktemp -d)/repo
       git init -q "$repo" && cd "$repo"
+      git config core.quotePath false   # names as they are, accents too
       git fetch -q "$CI_PROJECT_URL.git" "+refs/heads/$branch:refs/b"
+      # now FILE: its name today, after any renames; nothing if it was removed
+      now() {
+          local f=$1 gone i
+          for i in {1..10}; do
+              if git cat-file -e "$CI_COMMIT_SHA:$f" 2> /dev/null; then printf '%s\n' "$f"; return 0; fi
+              gone=$(git log -1 --no-renames --diff-filter=D --format=%H "$CI_COMMIT_SHA" -- ":(literal)$f")
+              [[ -n $gone ]] || return 0
+              f=$(git show -M --diff-filter=R --name-status --format= "$gone" | F=$f awk -F '\t' '$2 == ENVIRON["F"] { print $3 }')
+              [[ -n $f ]] || return 0
+          done
+      }
       : > ../pairs
       if [[ ${PRE_PARSER_REFRESH:-} ]]; then
-          # every merge request merged into this branch that added a proposal it still has
+          # every merge request merged into this branch that added a proposal
           page=1
           while :; do
               batch=$(curl -fsS "${auth[@]}" "$api/merge_requests?state=merged&target_branch=$branch&per_page=100&page=$page")
               for MR in $(jq -r '.[].iid' <<<"$batch"); do
                   file=$(curl -fsS "${auth[@]}" "$api/merge_requests/$MR/diffs?per_page=100" \
                       | jq -r '[.[] | select(.new_file) | .new_path | select(test("^[^/]+\\.md$"))][0] // empty') || file=
-                  [[ -n $file ]] && git cat-file -e "$CI_COMMIT_SHA:$file" 2> /dev/null && printf '%s\t%s\n' "$MR" "$file" >> ../pairs
+                  [[ -z $file ]] || printf '%s\t%s\n' "$MR" "$file" >> ../pairs
               done
               [[ $(jq length <<<"$batch") == 100 ]] || break
               page=$((page + 1))
@@ -168,10 +205,13 @@ proposal:
       else
           [[ ! $CI_COMMIT_BEFORE_SHA =~ ^0+$ ]] || { echo "a new branch: no proposal changed"; exit 0; }
           git cat-file -e "$CI_COMMIT_BEFORE_SHA^{commit}" 2> /dev/null || { echo "the earlier commit is gone (a force push): nothing compared"; exit 0; }
-          git diff --diff-filter=AM --name-only "$CI_COMMIT_BEFORE_SHA" "$CI_COMMIT_SHA" | grep -E '^[^/]+\.md$' | head -n 20 > ../files || true
+          git diff -M --diff-filter=AMRD --name-status "$CI_COMMIT_BEFORE_SHA" "$CI_COMMIT_SHA" | awk -F '\t' '{ for (i = 2; i <= NF; i++) print $i }' | grep -E '^[^/]+\.md$' | head -n 20 > ../files || true
           while IFS= read -r file; do
-              # the merge request that added it: the commit that first added the file, merged into this branch
-              added=$(git log --diff-filter=A --format=%H "$CI_COMMIT_SHA" -- "$file" | tail -n 1)
+              # the merge request that added it: the commit that first added the file (under an
+              # earlier name too), merged into this branch
+              from=$CI_COMMIT_SHA
+              git cat-file -e "$from:$file" 2> /dev/null || from=$CI_COMMIT_BEFORE_SHA
+              added=$(git log --follow --diff-filter=A --format=%H "$from" -- ":(literal)$file" | tail -n 1)
               [[ -n $added ]] || continue
               MR=$(curl -fsS "${auth[@]}" "$api/repository/commits/$added/merge_requests" \
                   | jq -r --arg b "$branch" '[.[] | select(.state == "merged" and .target_branch == $b)][0].iid // empty') || MR=
@@ -179,11 +219,19 @@ proposal:
               printf '%s\t%s\n' "$MR" "$file" >> ../pairs
           done < ../files
       fi
-      while IFS=$'\t' read -r MR file; do
-          path=$(jq -rn --arg f "$file" '$f | @uri')
+      failed=0
+      while IFS=$'\t' read -r MR was; do
+          file=$(now "$was")
+          if [[ -z $file ]]; then
+              echo "$was: !$MR, removed"
+              comment "$MR" "$(printf '✅ Merged. The proposal has since been removed from %s (it was `%s`).' "$branch" "$(tr -d '`' <<<"$was")")" || failed=1
+              continue
+          fi
+          path=$(jq -rn --arg f "$file" '$f | split("/") | map(@uri) | join("/")')
           echo "$file: !$MR"
           sum=$(summary "$CI_COMMIT_SHA" "$file")
           [[ -z $sum ]] || sum=$(printf '\n\nAs of %s:\n%s' "${CI_COMMIT_SHA:0:8}" "$sum")
           comment "$MR" "$(printf '✅ Merged. The proposal on %s: [%s](%s/-/blob/%s/%s) · [edit it](%s/-/edit/%s/%s)%s' \
-              "$branch" "$(tr -d '[]`' <<<"$file")" "$CI_PROJECT_URL" "$branch" "$path" "$CI_PROJECT_URL" "$branch" "$path" "$sum")"
-      done < ../pairs
+              "$branch" "$(tr -d '[]`' <<<"$file")" "$CI_PROJECT_URL" "$branch" "$path" "$CI_PROJECT_URL" "$branch" "$path" "$sum")" || failed=1
+      done < <(awk -F '\t' '!seen[$1]++' ../pairs)   # a rename lists both names
+      exit "$failed"
