@@ -82,11 +82,22 @@ variables:
       rm -rf "$d"
   }
 
-pre_parser:
+# Only plowsof runs the check (plowsofff on repo.getmonero.org). Anyone else's pipeline waits as
+# a manual job, and stops with a message if they start it. In a contributor's fork there is no
+# token to comment with, so the run that counts is the one in the main project.
+"proposal check (run manually by plowsof)":
   image: debian@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8
   rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_SERVER_HOST == "repo.getmonero.org" && $GITLAB_USER_LOGIN == "plowsofff"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_SERVER_HOST == "gitlab.com" && $GITLAB_USER_LOGIN == "plowsof"
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: manual
   script:
+    - |
+      case "$CI_SERVER_HOST/$GITLAB_USER_LOGIN" in
+          repo.getmonero.org/plowsofff | gitlab.com/plowsof) ;;
+          *) echo "This check is run manually by plowsof. Nothing is wrong with your proposal, please wait."; exit 1 ;;
+      esac
     - *setup
     - |
       MR=$CI_MERGE_REQUEST_IID
