@@ -74,13 +74,18 @@ workflow:
   # summary REV FILE: the proposal FILE at REV as the site reads it, once in Work in Progress or
   # Completed: its stage, its payouts and what remains of its amount, its tags. In a code block,
   # without backticks, entities as text: a proposal's words can't add links or mention anyone.
-  # Nothing if it doesn't read, or is still funding required.
+  # A warning with the reason if it can't be read; nothing if it is still funding required.
   summary() {
       local d line stages f=${2##*/}
       d=$(mktemp -d)
       git show "$1:$2" > "$d/$f" 2> /dev/null || return 0
-      line=$(cd "$d" && LC_ALL=C awk -f "$tools/frontmatter.awk" "$f" 2> /dev/null) || line=
-      [[ -n $line && $(cut -f2 <<<"$line") != fr ]] || return 0
+      line=$(cd "$d" && LC_ALL=C awk -f "$tools/frontmatter.awk" "$f" 2> "$d/why") || line=
+      if [[ -z $line ]]; then
+          printf '\n⚠️ This file can'"'"'t be read as a proposal:\n\n```\n%s\n```\n' \
+              "$(sed 's/^skipping [^:]*: //' "$d/why" | head -n 1 | tr -d '`' | cut -c 1-300)"
+          rm -rf "$d"; return 0
+      fi
+      [[ $(cut -f2 <<<"$line") != fr ]] || { rm -rf "$d"; return 0; }
       stages='{"fr": "Funding Required", "wip": "Work in Progress", "cp": "Completed"}'
       (cd "$d" && LC_ALL=C awk -f "$tools/markdown.awk" "$f") | jq -r --arg l "$line" --argjson s "$stages" '
           def text: gsub("&lt;"; "<") | gsub("&gt;"; ">") | gsub("&quot;"; "\"") | gsub("&#39;|&apos;"; "\u0027") | gsub("&amp;"; "&") | gsub("`"; "");
