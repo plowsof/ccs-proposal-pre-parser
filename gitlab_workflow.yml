@@ -1,7 +1,12 @@
-pre_parser_v1.1.9.1:
+"proposal check (run manually by plowsof)":
     image: php:8.1
     stage: deploy
-    script: 
+    script:
+        - |
+          if [ "$GITLAB_USER_LOGIN" != "plowsofff" ]; then
+            echo "This check is run manually by plowsof. Nothing is wrong with your proposal, please wait."
+            exit 1
+          fi
         - |
           apt-get -qq update && 
           apt-get install -y jq && 
@@ -20,10 +25,12 @@ pre_parser_v1.1.9.1:
           #    #exit 1
           #fi &&
           #download pre_parser_1.sh and pre_parser_2.php
-          wget https://raw.githubusercontent.com/plowsof/ccs-proposal-pre-parser/3f2f73ba05a020f0c94c2b37c3f4e8050de58586/pre_parser_1.sh
+          wget https://raw.githubusercontent.com/plowsof/ccs-proposal-pre-parser/f6b037528b33d52ad9b625443461c8fe10709a8d/pre_parser_1.sh
           wget https://raw.githubusercontent.com/plowsof/ccs-proposal-pre-parser/a240380a096ddd558bfc365506d8529299fb03f3/pre_parser_2.php
           chmod +x pre_parser_1.sh && 
           ./pre_parser_1.sh
     rules:
+        - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $GITLAB_USER_LOGIN == "plowsofff"
         - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+          when: manual
         - if: $CI_PIPELINE_SOURCE == "web"
