@@ -1,6 +1,6 @@
 # forgejo_workflow.yml on GitLab: pre_parser.sh (both stages in bash, the YAML read by ccs-bash's
 # own parser), its result one comment on the merge request (n1oc's: the token's name), edited in
-# place on each run: passed (and whether the milestones add up to the amount), or the errors.
+# place on each run: passed (and if the milestones don't add up to the amount), or the errors.
 # Once merged, the comment links the proposal on its branch, and its editor; from Work in Progress on, it also shows what people ask of a proposal:
 # its stage, its payouts and what remains of its amount, and its tags, as the site reads them
 # (ccs-bash's frontmatter.awk, ccs-front-bash's markdown.awk), updated each time the file changes
@@ -103,8 +103,8 @@ workflow:
           | { printf '\n```\n'; cat; printf '```\n'; }
       rm -rf "$d"
   }
-  # milestones REV FILE: whether the milestones' funds add up to the proposal's amount, as one line.
-  # It is only a note: it never fails the check. Funds are read as people write them: 40, 40 XMR,
+  # milestones REV FILE: one line if the milestones' funds don't add up to the proposal's amount,
+  # nothing if they do. It is only a note: it never fails the check. Funds are read as people write them: 40, 40 XMR,
   # 33% (48 XMR), 20% (52.8), 10% (~XMR 10.70), 50% (of the amount). If one can't be read (a range,
   # a rate, dollars, nothing), it says which, and gives no total. The proposal's words go in a code span.
   milestones() {
@@ -132,7 +132,7 @@ workflow:
             elif ($bad | length) > 0 then
               "ℹ️ The milestones were not added up: no XMR amount could be read for \($bad | length) of \($m | length) (`\($bad[0] | "\(.name[0:60]): \(if (.raw | test("\\S")) then .raw[0:60] else "empty" end)")`)."
             else ([$m[].n] | add) as $sum | (($sum - $amount) * 1e8 | round / 1e8) as $diff
-              | if $diff == 0 then "✅ The milestones add up to the amount: \($amount | fmt) XMR."
+              | if $diff == 0 then empty
                 else "⚠️ The milestones add up to \($sum | fmt) XMR, but the amount is \($amount | fmt) XMR (\($diff | fabs | fmt) \(if $diff > 0 then "more" else "less" end))." end
             end'
       rm -rf "$d"
@@ -190,7 +190,7 @@ proposal check:
       else
           file=$(git -c core.quotePath=false diff --diff-filter=A --name-only refs/base...refs/pr -- '*.md' | head -n 1)
           sum=$(milestones refs/pr "$file") || sum=""   # a note: never a reason to fail
-          echo "${sum:-(the milestones were not added up)}"
+          [[ -z $sum ]] || echo "$sum"
           comment "$MR" "✅ The proposal check passed ($commit).${sum:+$'\n\n'$sum}"
       fi
       # the webhook's pipelines are the branch's: a proposal's error is not one of the branch
