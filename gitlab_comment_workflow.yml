@@ -1,10 +1,12 @@
 # forgejo_workflow.yml on GitLab: pre_parser.sh (both stages in bash, the YAML read by ccs-bash's
 # own parser), its result one comment on the merge request (n1oc's: the token's name), edited in
 # place on each run: passed (and if the milestones don't add up to the amount), or the errors.
-# Once merged, the comment links the proposal on its branch, and its editor; from Work in Progress on, it also shows what people ask of a proposal:
-# its stage, its payouts and what remains of its amount, and its tags, as the site reads them
+# Once merged, the comment shows the proposal's status and links its page on the site
+# (PRE_PARSER_SITE, https://ccs.getmonero.org if not set), its file on the branch, and its editor;
+# from Work in Progress on, it also shows what people ask of a proposal: its payouts and what remains of its amount, and its tags, as the site reads them
 # (ccs-bash's frontmatter.awk, ccs-front-bash's markdown.awk), updated each time the file changes
-# there (a payout, Completed, a tag). (gitlab_workflow.yml is the job ccs-proposals on
+# there (a payout, Completed, a tag). A payout added also gets a comment of its own, which
+# mentions the merge request's author. (gitlab_workflow.yml is the job ccs-proposals on
 # repo.getmonero.org runs: the two originals, no comment.)
 #
 # Set as the project's CI/CD configuration file (Settings > CI/CD > General pipelines; the API's
@@ -71,12 +73,66 @@ workflow:
           curl -fsS -o /dev/null -X POST "${auth[@]}" -H 'Content-Type: application/json' -d "$body" "$api/merge_requests/$1/notes" || { echo "(could not comment)"; return 1; }
       fi
   }
+  # status REV FILE: the proposal's status as the site reads it, and its page there; only that it is
+  # merged if the file can't be read. The site makes a new page when it next updates, not at the merge.
+  status() {
+      local d stage page f=${2##*/}
+      d=$(mktemp -d)
+      git show "$1:$2" > "$d/$f" 2> /dev/null || true
+      stage=$(cd "$d" && LC_ALL=C awk -f "$tools/frontmatter.awk" "$f" 2> /dev/null | cut -f2) || stage=
+      rm -rf "$d"
+      page="${PRE_PARSER_SITE:-https://ccs.getmonero.org}/proposals/$(jq -rn --arg f "${f%.md}" '$f | @uri').html"
+      case $stage in
+          fr) printf '**Status: Funding Required** · [funding page](%s) (there once the site updates)' "$page" ;;
+          wip) printf '**Status: Work in Progress** · [proposal page](%s)' "$page" ;;
+          cp) printf '**Status: Completed** · [proposal page](%s)' "$page" ;;
+          *) printf '✅ Merged.' ;;
+      esac
+  }
+  # payouts REV FILE: the proposal's amount and its payouts that are a number, as JSON; nothing if
+  # there is no such file or it can't be read
+  payouts() {
+      local d line f=${2##*/}
+      d=$(mktemp -d)
+      if git show "$1:$2" > "$d/$f" 2> /dev/null && line=$(cd "$d" && LC_ALL=C awk -f "$tools/frontmatter.awk" "$f" 2> /dev/null) && [[ -n $line ]]; then
+          (cd "$d" && LC_ALL=C awk -f "$tools/markdown.awk" "$f") | jq -c --arg a "$(cut -f6 <<<"$line")" '
+              def xmr: (capture("^\\s*(?<n>[0-9]+(\\.[0-9]+)?|[0-9]{1,3}(,[0-9]{3})+(\\.[0-9]+)?)\\s*(XMR)?\\s*$"; "i").n // null) | if . then gsub(","; "") | tonumber else null end;
+              {amount: ($a | tonumber? // 0), payouts: [.payouts[] | [(.[0] | gsub("[^A-Za-z0-9 ,./-]"; "")), (.[1] | xmr)] | select(.[1] // 0 > 0)]}'
+      fi
+      rm -rf "$d"
+  }
+  # paid OLD NEW AUTHOR: what to say of the payouts NEW has and OLD hadn't (both from payouts), to
+  # AUTHOR; nothing if there are no more than before (a date or an amount corrected)
+  paid() {
+      [[ -n $1 && -n $2 ]] || return 0
+      jq -rn --argjson o "$1" --argjson n "$2" --arg who "$3" '
+          def fmt: . * 1e8 | round / 1e8 | tostring;
+          (($n.payouts | length) - ($o.payouts | length)) as $more
+          | select($more > 0)
+          | (reduce $o.payouts[] as $p ($n.payouts; (index([$p]) // null) as $i | if $i == null then . else del(.[$i]) end))[-$more:] as $new
+          | ($new | map("**\(.[1] | fmt) XMR**\(if .[0] | test("[A-Za-z0-9]") then " (\(.[0]))" else "" end)") | join(", ")) as $what
+          | "💰 @\($who): paid out \($what). \([$n.payouts[][1]] | add | fmt) of \($n.amount | fmt) XMR paid so far."'
+  }
+  # say_once MR KEY BODY: a comment of its own, once for each KEY (a job run again says it only once)
+  say_once() {
+      local page=1 notes me
+      if [[ -z ${PRE_PARSER_TOKEN:-} ]]; then echo "(no PRE_PARSER_TOKEN: no comment)"; return 0; fi
+      me=$(curl -fsS "${auth[@]}" "$CI_API_V4_URL/user" | jq -er '.id') || { echo "(could not read the token's user: no comment)"; return 1; }
+      while :; do
+          notes=$(curl -fsS "${auth[@]}" "$api/merge_requests/$1/notes?per_page=100&sort=asc&page=$page") || { echo "(could not read the comments: no comment)"; return 1; }
+          if jq -e --argjson me "$me" --arg k "<!-- $2 -->" 'any(.[]; .author.id == $me and (.body | startswith($k)))' <<<"$notes" > /dev/null; then return 0; fi
+          [[ $(jq length <<<"$notes") == 100 ]] || break
+          page=$((page + 1))
+      done
+      printf '<!-- %s -->\n%s' "$2" "$3" | jq -Rs '{body: .}' \
+          | curl -fsS -o /dev/null -X POST "${auth[@]}" -H 'Content-Type: application/json' -d @- "$api/merge_requests/$1/notes" || { echo "(could not comment)"; return 1; }
+  }
   # summary REV FILE: the proposal FILE at REV as the site reads it, once in Work in Progress or
-  # Completed: its stage, its payouts and what remains of its amount, its tags. In a code block,
+  # Completed: its payouts and what remains of its amount, its tags. In a code block,
   # without backticks, entities as text: a proposal's words can't add links or mention anyone.
   # A warning with the reason if it can't be read; nothing if it is still funding required.
   summary() {
-      local d line stages f=${2##*/}
+      local d line f=${2##*/}
       d=$(mktemp -d)
       git show "$1:$2" > "$d/$f" 2> /dev/null || return 0
       line=$(cd "$d" && LC_ALL=C awk -f "$tools/frontmatter.awk" "$f" 2> "$d/why") || line=
@@ -86,8 +142,7 @@ workflow:
           rm -rf "$d"; return 0
       fi
       [[ $(cut -f2 <<<"$line") != fr ]] || { rm -rf "$d"; return 0; }
-      stages='{"fr": "Funding Required", "wip": "Work in Progress", "cp": "Completed"}'
-      (cd "$d" && LC_ALL=C awk -f "$tools/markdown.awk" "$f") | jq -r --arg l "$line" --argjson s "$stages" '
+      (cd "$d" && LC_ALL=C awk -f "$tools/markdown.awk" "$f") | jq -r --arg l "$line" '
           def text: gsub("&lt;"; "<") | gsub("&gt;"; ">") | gsub("&quot;"; "\"") | gsub("&#39;|&apos;"; "\u0027") | gsub("&amp;"; "&") | gsub("`"; "");
           # a payout as written ("40", "40.5 XMR", "1,500"): its number, or null if it is anything
           # else ("890 (refund)", a date), which is shown but not counted
@@ -96,7 +151,7 @@ workflow:
           ($l | split("\t")) as $f | ($f[5] | tonumber? // 0) as $amount
           | [.payouts[] | select(.[0] != "" or .[1] != "")] as $p
           | ([$p[] | .[1] | xmr // 0] | add // 0) as $paid
-          | "\($s[$f[1]] // $f[1]): \($amount | fmt) XMR, \($paid | fmt) paid out\(if $f[1] == "cp" then "" else ", \([$amount - $paid, 0] | max | fmt) remaining" end)", "",
+          | "\($amount | fmt) XMR, \($paid | fmt) paid out\(if $f[1] == "cp" then "" else ", \([$amount - $paid, 0] | max | fmt) remaining" end)", "",
             "Payouts:",
             (if ($p | length) == 0 then "  (none yet)" else $p[] | "  \(.[0] | text) · \((.[1] | xmr) as $n | if $n then "\($n | fmt) XMR" elif .[1] == "" then "no amount" else "\(.[1] | text) (not counted)" end)" end),
             ($f[9] // "" | split("\u001f") | map(select(. != "") | text) | if length > 0 then "", "Tags: \(join(", "))" else empty end)' \
@@ -198,7 +253,7 @@ proposal check:
 
 # A push to a protected branch (a merge, a maintainer's edit: a payout, a stage): for each
 # proposal it adds, changes, renames or removes, the merge request that added it gets the comment:
-# a link to the proposal on that branch and to edit it there, its stage, payouts and what remains,
+# its status and page, a link to the file on that branch and to edit it there, its payouts and what remains,
 # as they are now; or that it was removed. At most 20 proposals a push (a branch pushed whole changes none: no earlier commit).
 #
 # PRE_PARSER_REFRESH=1, a pipeline run by hand on such a branch (Build > Pipelines > Run
@@ -230,6 +285,22 @@ proposal:
               [[ -n $f ]] || return 0
           done
       }
+      # added REV FILE: the commit that first added FILE, under an earlier name too. Not git log
+      # --follow: it follows copies, and a new proposal is often a copy of its author's last one.
+      added() {
+          local f=$2 c commit="" was old new i
+          for i in {1..10}; do
+              c=$(git log --full-history --no-renames --diff-filter=A --format=%H "$1" -- ":(literal)$f" | tail -n 1)
+              [[ -n $c ]] || break
+              commit=$c was=""
+              while IFS= read -r -d '' _ && IFS= read -r -d '' old && IFS= read -r -d '' new; do
+                  [[ $new != "$f" ]] || was=$old
+              done < <(git show -M --diff-filter=R --name-status -z --format= "$commit")
+              [[ -n $was ]] || break
+              f=$was
+          done
+          printf '%s\n' "$commit"
+      }
       : > ../pairs
       if [[ ${PRE_PARSER_REFRESH:-} ]]; then
           # every merge request merged into this branch that added a proposal
@@ -253,7 +324,7 @@ proposal:
               # earlier name too), merged into this branch
               from=$CI_COMMIT_SHA
               git cat-file -e "$from:$file" 2> /dev/null || from=$CI_COMMIT_BEFORE_SHA
-              added=$(git log --follow --diff-filter=A --format=%H "$from" -- ":(literal)$file" | tail -n 1)
+              added=$(added "$from" "$file")
               [[ -n $added ]] || continue
               MR=$(curl -fsS "${auth[@]}" "$api/repository/commits/$added/merge_requests" \
                   | jq -r --arg b "$branch" '[.[] | select(.state == "merged" and .target_branch == $b)][0].iid // empty') || MR=
@@ -273,7 +344,15 @@ proposal:
           echo "$file: !$MR"
           sum=$(summary "$CI_COMMIT_SHA" "$file")
           [[ -z $sum ]] || sum=$(printf '\n\nAs of %s:\n%s' "${CI_COMMIT_SHA:0:8}" "$sum")
-          comment "$MR" "$(printf '✅ Merged. The proposal on %s: [%s](%s/-/blob/%s/%s) · [edit it](%s/-/edit/%s/%s)%s' \
-              "$branch" "$(tr -d '[]`' <<<"$file")" "$CI_PROJECT_URL" "$branch" "$path" "$CI_PROJECT_URL" "$branch" "$path" "$sum")" || failed=1
+          comment "$MR" "$(printf '%s\n\nThe proposal on %s: [%s](%s/-/blob/%s/%s) · [edit it](%s/-/edit/%s/%s)%s' \
+              "$(status "$CI_COMMIT_SHA" "$file")" "$branch" "$(tr -d '[]`' <<<"$file")" "$CI_PROJECT_URL" "$branch" "$path" "$CI_PROJECT_URL" "$branch" "$path" "$sum")" || failed=1
+          # a payout added: a comment of its own, which mentions the author (an edit tells no one)
+          if [[ -z ${PRE_PARSER_REFRESH:-} ]]; then
+              more=$(paid "$(payouts "$CI_COMMIT_BEFORE_SHA" "$was")" "$(payouts "$CI_COMMIT_SHA" "$file")" AUTHOR) || more=
+              if [[ -n $more ]]; then
+                  who=$(curl -fsS "${auth[@]}" "$api/merge_requests/$MR" | jq -er '.author.username') \
+                      && say_once "$MR" "payout $CI_COMMIT_SHA" "${more/@AUTHOR:/@$who:}" || failed=1
+              fi
+          fi
       done < <(awk -F '\t' '!seen[$1]++' ../pairs)   # a rename lists both names
       exit "$failed"
