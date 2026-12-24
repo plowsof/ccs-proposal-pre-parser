@@ -6,7 +6,7 @@
 # from Work in Progress on, it also shows what people ask of a proposal: its payouts and what remains of its amount, and its tags, as the site reads them
 # (ccs-bash's frontmatter.awk, ccs-front-bash's markdown.awk), updated each time the file changes
 # there (a payout, Completed, a tag). A payout added also gets a comment of its own, which
-# mentions the merge request's author. (gitlab_workflow.yml is the job ccs-proposals on
+# mentions the merge request's author, and an edit there gets the check of the front matter. (gitlab_workflow.yml is the job ccs-proposals on
 # repo.getmonero.org runs: the two originals, no comment.)
 #
 # Set as the project's CI/CD configuration file (Settings > CI/CD > General pipelines; the API's
@@ -127,7 +127,30 @@ workflow:
       printf '<!-- %s -->\n%s' "$2" "$3" | jq -Rs '{body: .}' \
           | curl -fsS -o /dev/null -X POST "${auth[@]}" -H 'Content-Type: application/json' -d @- "$api/merge_requests/$1/notes" || { echo "(could not comment)"; return 1; }
   }
-  # summary REV FILE: the proposal FILE at REV as the site reads it, once in Work in Progress or
+  # problems REV FILE: what pre_parser.sh says is wrong with a merged proposal's front matter, or
+  # nothing. It gets the front matter alone, as a new file in a repository of its own: what it checks
+  # of a merge request (the description, the name, the images) has nothing to find there.
+  problems() {
+      local d f=${2##*/}
+      d=$(mktemp -d)
+      if git show "$1:$2" > "$d/whole" 2> /dev/null; then
+          git init -q "$d/r"
+          (
+              cd "$d/r"
+              git config core.autocrlf false; git config user.name check; git config user.email check@localhost
+              git commit -q --allow-empty -m base
+              git tag base
+              awk '{ print } /^---[ \t\r]*$/ && ++n == 2 { exit } END { print "text" }' ../whole > "$f"
+              git add -A
+              git commit -q -m proposal
+              echo text > ../description
+              BASE=base HEAD=HEAD DESCRIPTION=../description FRONTMATTER_AWK="$tools/frontmatter.awk" bash "$tools/pre_parser.sh" > ../out 2>&1 || true
+          )
+          sed 's/\x1b\[[0-9;]*m//g' "$d/out" | grep -E '^Error: ' | tr -d '`' | cut -c 1-400 || true
+      fi
+      rm -rf "$d"
+  }
+  # summary REV FILE [SAID]: (SAID: why it can't be read is said already) the proposal FILE at REV as the site reads it, once in Work in Progress or
   # Completed: its payouts and what remains of its amount, its tags. In a code block,
   # without backticks, entities as text: a proposal's words can't add links or mention anyone.
   # A warning with the reason if it can't be read; nothing if it is still funding required.
@@ -137,6 +160,7 @@ workflow:
       git show "$1:$2" > "$d/$f" 2> /dev/null || return 0
       line=$(cd "$d" && LC_ALL=C awk -f "$tools/frontmatter.awk" "$f" 2> "$d/why") || line=
       if [[ -z $line ]]; then
+          [[ -z ${3:-} ]] || { rm -rf "$d"; return 0; }
           printf '\n⚠️ This file can'"'"'t be read as a proposal:\n\n```\n%s\n```\n' \
               "$(sed 's/^skipping [^:]*: //' "$d/why" | head -n 1 | tr -d '`' | cut -c 1-300)"
           rm -rf "$d"; return 0
@@ -342,10 +366,27 @@ proposal:
           fi
           path=$(jq -rn --arg f "$file" '$f | split("/") | map(@uri) | join("/")')
           echo "$file: !$MR"
-          sum=$(summary "$CI_COMMIT_SHA" "$file")
+          # a merged proposal edited: its front matter checked as a merge request's is, and its
+          # milestones added up. A mistake this edit made fails the job, so GitLab tells its author.
+          said="" wrong=""
+          if [[ -z ${PRE_PARSER_REFRESH:-} ]] && git cat-file -e "$CI_COMMIT_BEFORE_SHA:$was" 2> /dev/null; then
+              wrong=$(problems "$CI_COMMIT_SHA" "$file")
+              if [[ -n $wrong ]]; then
+                  echo "$wrong"
+                  if [[ $wrong == "$(problems "$CI_COMMIT_BEFORE_SHA" "$was")" ]]; then
+                      said=$(printf '\n\n⚠️ The front matter has a mistake, there before the last edit too:\n\n```\n%s\n```' "$wrong")
+                  else
+                      said=$(printf '\n\n❌ The last edit (%s) made a mistake in the front matter:\n\n```\n%s\n```' "${CI_COMMIT_SHA:0:8}" "$wrong")
+                      failed=1
+                  fi
+              fi
+              ms=$(milestones "$CI_COMMIT_SHA" "$file")
+              [[ -z $ms ]] || said+=$(printf '\n\n%s' "$ms")
+          fi
+          sum=$(summary "$CI_COMMIT_SHA" "$file" "$wrong")
           [[ -z $sum ]] || sum=$(printf '\n\nAs of %s:\n%s' "${CI_COMMIT_SHA:0:8}" "$sum")
-          comment "$MR" "$(printf '%s\n\nThe proposal on %s: [%s](%s/-/blob/%s/%s) · [edit it](%s/-/edit/%s/%s)%s' \
-              "$(status "$CI_COMMIT_SHA" "$file")" "$branch" "$(tr -d '[]`' <<<"$file")" "$CI_PROJECT_URL" "$branch" "$path" "$CI_PROJECT_URL" "$branch" "$path" "$sum")" || failed=1
+          comment "$MR" "$(printf '%s\n\nThe proposal on %s: [%s](%s/-/blob/%s/%s) · [edit it](%s/-/edit/%s/%s)%s%s' \
+              "$(status "$CI_COMMIT_SHA" "$file")" "$branch" "$(tr -d '[]`' <<<"$file")" "$CI_PROJECT_URL" "$branch" "$path" "$CI_PROJECT_URL" "$branch" "$path" "$said" "$sum")" || failed=1
           # a payout added: a comment of its own, which mentions the author (an edit tells no one)
           if [[ -z ${PRE_PARSER_REFRESH:-} ]]; then
               more=$(paid "$(payouts "$CI_COMMIT_BEFORE_SHA" "$was")" "$(payouts "$CI_COMMIT_SHA" "$file")" AUTHOR) || more=
