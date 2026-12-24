@@ -1,7 +1,7 @@
 # forgejo_workflow.yml on GitLab: pre_parser.sh (both stages in bash, the YAML read by ccs-bash's
 # own parser), its result one comment on the merge request (n1oc's: the token's name), edited in
-# place on each run: passed, or the errors. Once merged, the comment links the proposal on its
-# branch, and its editor; from Work in Progress on, it also shows what people ask of a proposal:
+# place on each run: passed (and whether the milestones add up to the amount), or the errors.
+# Once merged, the comment links the proposal on its branch, and its editor; from Work in Progress on, it also shows what people ask of a proposal:
 # its stage, its payouts and what remains of its amount, and its tags, as the site reads them
 # (ccs-bash's frontmatter.awk, ccs-front-bash's markdown.awk), updated each time the file changes
 # there (a payout, Completed, a tag). (gitlab_workflow.yml is the job ccs-proposals on
@@ -103,6 +103,40 @@ workflow:
           | { printf '\n```\n'; cat; printf '```\n'; }
       rm -rf "$d"
   }
+  # milestones REV FILE: whether the milestones' funds add up to the proposal's amount, as one line.
+  # It is only a note: it never fails the check. Funds are read as people write them: 40, 40 XMR,
+  # 33% (48 XMR), 20% (52.8), 10% (~XMR 10.70), 50% (of the amount). If one can't be read (a range,
+  # a rate, dollars, nothing), it says which, and gives no total. The proposal's words go in a code span.
+  milestones() {
+      local d line f=${2##*/}
+      d=$(mktemp -d)
+      git show "$1:$2" > "$d/$f" 2> /dev/null || return 0
+      line=$(cd "$d" && LC_ALL=C awk -f "$tools/frontmatter.awk" "$f" 2> /dev/null) || line=
+      [[ -z $line ]] || (cd "$d" && LC_ALL=C awk -f "$tools/markdown.awk" "$f") | jq -r --arg l "$line" '
+          def text: gsub("&lt;"; "<") | gsub("&gt;"; ">") | gsub("&quot;"; "\"") | gsub("&#39;|&apos;"; "\u0027") | gsub("&amp;"; "&") | gsub("[`\\s]+"; " ");
+          def num: if test("^([0-9]+|[0-9]{1,3}(,[0-9]{3})+)?(\\.[0-9]+)?$") and test("[0-9]") then gsub(","; "") | "0\(.)" | tonumber else null end;
+          def fmt: . * 1e8 | round / 1e8 | tostring;
+          def funds($amount): text
+              | if test("[0-9]\\s*(-|–|—|\\+|/|to|or|and|\\s)\\s*[0-9.]"; "i") or test("(^|[\\s(])-\\s*[0-9.]|[x×*]\\s*[0-9]|(XMR|Monero)\\s*(/|per\\b|each\\b|a\\b)"; "i")
+                  or ([capture("(?<n>[0-9.,]*[0-9])\\s*(XMR|Monero)\\b"; "ig").n] | unique | length) > 1 then null
+                else ([capture("(?<n>[0-9.,]*[0-9])\\s*(XMR|Monero)\\b"; "ig").n] | first)
+                  // ([capture("\\bXMR\\s*(?<n>[0-9.,]*[0-9])(?![0-9a-z])"; "ig").n] | first)
+                  // (capture("^\\s*[0-9.]+\\s*%\\s*\\(\\s*(?<n>[0-9.,]+)\\s*\\)\\s*$").n // null)
+                  // (capture("^\\s*(?<n>[0-9.,]+)\\s*$").n // null)
+                  // (capture("^\\s*(?<p>[0-9.]+)\\s*%\\s*$").p // null | if . then num | if . then . * $amount / 100 | tostring else null end else null end)
+                  | if . then num else null end end;
+          ($l | split("\t")[5] | tonumber? // 0) as $amount
+          | [.milestones[] | {name: (.[0] | text), raw: (.[1] | text), n: (.[1] | funds($amount))}] as $m
+          | [$m[] | select(.n == null)] as $bad
+          | if ($m | length) == 0 or $amount == 0 then empty
+            elif ($bad | length) > 0 then
+              "ℹ️ The milestones were not added up: no XMR amount could be read for \($bad | length) of \($m | length) (`\($bad[0] | "\(.name[0:60]): \(if (.raw | test("\\S")) then .raw[0:60] else "empty" end)")`)."
+            else ([$m[].n] | add) as $sum | (($sum - $amount) * 1e8 | round / 1e8) as $diff
+              | if $diff == 0 then "✅ The milestones add up to the amount: \($amount | fmt) XMR."
+                else "⚠️ The milestones add up to \($sum | fmt) XMR, but the amount is \($amount | fmt) XMR (\($diff | fabs | fmt) \(if $diff > 0 then "more" else "less" end))." end
+            end'
+      rm -rf "$d"
+  }
 
 # On a merge request pipeline, and on the webhook. In a contributor's fork there is no token, so the
 # result is only in the log; the webhook's run, in this project, comments.
@@ -154,7 +188,10 @@ proposal check:
       elif ((rc)); then
           comment "$MR" "$(printf '❌ The proposal check failed (%s).\n\n```\n%s\n```\n%s\n[The check'"'"'s log](%s)\n' "$commit" "${result:-See the log.}" "$diff" "$CI_JOB_URL")"
       else
-          comment "$MR" "✅ The proposal check passed ($commit)."
+          file=$(git -c core.quotePath=false diff --diff-filter=A --name-only refs/base...refs/pr -- '*.md' | head -n 1)
+          sum=$(milestones refs/pr "$file") || sum=""   # a note: never a reason to fail
+          echo "${sum:-(the milestones were not added up)}"
+          comment "$MR" "✅ The proposal check passed ($commit).${sum:+$'\n\n'$sum}"
       fi
       # the webhook's pipelines are the branch's: a proposal's error is not one of the branch
       [[ $CI_PIPELINE_SOURCE == trigger ]] || exit "$rc"
